@@ -184,6 +184,8 @@ $(BLIBEX)/gen_veorun_static_symtable: ../scripts/gen_veorun_static_symtable
 $(BVE)/veo_urpc.o: veo_urpc.c
 	$(NCC) $(NCCFLAGS) -fpic -DAVEO_VERSION_STRING=\"$(VERSION)\" -o $@ -c $<
 
+$(BVE)/veo_urpc_ve.o: NCCFLAGS += -fopenmp
+
 $(BVH)/veo_urpc.o: veo_urpc.c
 	$(GCC) $(GCCFLAGS) -fpic -DAVEO_VERSION_STRING=\"$(VERSION)\" -o $@ -c $<
 

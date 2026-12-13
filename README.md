@@ -22,11 +22,9 @@ This project aims at tackling and solving some of the issues of the original VEO
   * Performance analysis of the VE side with **ftrace** works and is simple to use.
   * In principle AVEO VE kernels can even be connected with each other through NEC VE-MPI. An API for simplifying this is being worked on. 
 
-There is a drawback for the reduced latency: it is obtained by polling
-in tight loops, therefore the VE core running the `aveorun` tool will
-be continuously spinning. Also the VH cores actively waiting for the
-request to finish (by `veo_call_wait_result()`) will be spinning and
-using power.
+By default, `aveorun` polls continuously to minimize call latency. For
+applications with gaps between requests, [adaptive idle waiting](#adaptive-idle-waiting)
+can reduce VE activity. VH cores waiting in `veo_call_wait_result()` still spin.
 
 **NOTE:** This code is being actively developed, so is rough around the edges. Take it as a working beta. Please report issues in github!
 
@@ -136,6 +134,33 @@ This helper is compiled with OpenMP support, therefore if you have sequential co
 ```
 export VE_OMP_NUM_THREADS=1
 ```
+
+### Adaptive idle waiting
+
+To let the VE sleep between bursts of work, set these variables before
+creating the VE process.
+
+```sh
+export VEO_IDLE_TIMEOUT_MS=100
+export VEO_IDLE_POLL_US=1000
+```
+
+After approximately 100 ms without a command, the primary thread sleeps
+for 1 ms between queue checks. OpenMP workers wait at a blocking barrier.
+The primary releases the team before dispatching the next command, so
+offloaded functions can use the full team. The first call after an idle
+period can incur a polling interval plus scheduling and wake-up time.
+Subsequent calls return to continuous polling.
+
+- `VEO_IDLE_TIMEOUT_MS` sets the idle threshold in milliseconds. Zero or
+  unset keeps continuous polling. The dispatcher samples the clock every
+  1,024 empty polls.
+- `VEO_IDLE_POLL_US` sets the sleep interval in microseconds (1 to 999999,
+  default 1000). Smaller values trade more frequent wake-ups for shorter
+  response times.
+
+Invalid settings fall back to their defaults. With `VE_OMP_NUM_THREADS=1`
+each context waits independently without creating a parallel region.
 
 ### VE Performance Profiling with FTRACE
 

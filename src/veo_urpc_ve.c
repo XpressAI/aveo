@@ -23,7 +23,10 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <limits.h>
+#include <omp.h>
 #include <pthread.h>
+#include <time.h>
 
 #include "veo_urpc.h"
 
@@ -31,6 +34,70 @@ extern __thread int __veo_finish;
 pthread_t __handler_loop_pthreads[MAX_VE_CORES];
 int __num_ve_peers = 0;
 extern __thread urpc_peer_t *__thr_up;
+
+static int idle_setting(const char *name, int fallback, int min, int max)
+{
+  const char *value = getenv(name);
+  if (!value)
+    return fallback;
+
+  char *end;
+  long n = strtol(value, &end, 10);
+  if (end == value || *end || n < min || n > max) {
+    VEO_ERROR("invalid %s=%s, using %d", name, value, fallback);
+    return fallback;
+  }
+  return (int)n;
+}
+
+// The queue resides in host memory. Peek with the same loads as urpc_get_cmd,
+// leaving all mailbox reads and updates to the normal progress loop.
+static int command_pending(const transfer_queue_t *tq)
+{
+  int64_t put, get;
+  asm volatile("lhm.l %0,0(%1)" : "=r"(put) : "r"(&tq->last_put_req));
+  asm volatile("lhm.l %0,0(%1)" : "=r"(get) : "r"(&tq->last_get_req));
+  asm volatile("fencem 3" ::: "memory");
+  return put != get;
+}
+
+static void wait_for_command(const transfer_queue_t *tq, int poll_us)
+{
+  const struct timespec delay = {0, poll_us * 1000L};
+  // Return to the dispatcher periodically even if the queue stays empty.
+  for (int i = 0; i < 1000000 / poll_us && !command_pending(tq); ++i) {
+    if (nanosleep(&delay, NULL))
+      break;
+  }
+}
+
+static int park_workers(const transfer_queue_t *tq, int poll_us)
+{
+  if (omp_get_max_threads() == 1) {
+    wait_for_command(tq, poll_us);
+    return 0;
+  }
+
+  // An OpenMP barrier can spin. Block the workers on a pthread barrier
+  // and leave the parallel region before dispatching any user code.
+  pthread_barrier_t wake;
+  int error;
+#pragma omp parallel shared(wake, error, tq, poll_us)
+  {
+#pragma omp single
+    {
+      error = pthread_barrier_init(&wake, NULL, omp_get_num_threads());
+    }
+    if (!error) {
+      if (omp_get_thread_num() == 0)
+        wait_for_command(tq, poll_us);
+      pthread_barrier_wait(&wake);
+    }
+  }
+  if (!error)
+    pthread_barrier_destroy(&wake);
+  return error;
+}
 
 //
 // VE side main handler loop
@@ -46,12 +113,39 @@ void *ve_handler_loop(void *arg)
 
   urpc_set_receiver_flags(&up->recv, 1);
 
+  int timeout_ms = idle_setting("VEO_IDLE_TIMEOUT_MS", 0, 0, INT_MAX);
+  int poll_us = timeout_ms ? idle_setting("VEO_IDLE_POLL_US", 1000, 1, 999999) : 0;
+  unsigned int empty = 0;
+  int64_t idle_since = -1;
+
   __veo_finish = 0;
   while (!__veo_finish) {
-    // carefull with number of progress calls
-    // number * max_send_buff_size should not be larger than what we have
-    // as send buffer memory
-    ve_urpc_recv_progress(up, 3);
+    // Limit the commands per call to fit the available send buffer.
+    int done = ve_urpc_recv_progress(up, 3);
+    if (!timeout_ms)
+      continue;
+    if (done) {
+      empty = 0;
+      idle_since = -1;
+      continue;
+    }
+    // Amortize the clock read over a batch of empty polls.
+    if (++empty % 1024)
+      continue;
+
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts)) {
+      VEO_ERROR("cannot read idle clock, reverting to polling");
+      timeout_ms = 0;
+      continue;
+    }
+    int64_t now = ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+    if (idle_since < 0)
+      idle_since = now;
+    if (now - idle_since >= timeout_ms && park_workers(up->recv.tq, poll_us)) {
+      VEO_ERROR("cannot initialize idle barrier, reverting to polling");
+      timeout_ms = 0;
+    }
   }
   ve_urpc_fini(up);
   return NULL;
