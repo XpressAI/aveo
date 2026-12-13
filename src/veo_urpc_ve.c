@@ -86,6 +86,15 @@ int veo_prev_req_result(int offs, uint64_t *result)
 // Handlers
 //
 
+// The new thread can start after newpeer_handler returns. Keep the
+// arguments on the receiving thread's stack for the entire dispatch loop.
+static void *peer_handler_loop(void *peer)
+{
+  urpc_peer_t *up = peer;
+  ve_handler_loop_arg_t arg = { .up = up, .core = up->core };
+  return ve_handler_loop(&arg);
+}
+
 static int newpeer_handler(urpc_peer_t *up, urpc_mb_t *m, int64_t req,
                            void *payload, size_t plen)
 {
@@ -96,8 +105,12 @@ static int newpeer_handler(urpc_peer_t *up, urpc_mb_t *m, int64_t req,
 
   urpc_unpack_payload(payload, plen, (char *)"IIL", &segid, &core, &stack_sz);
   new_up = ve_urpc_init(segid);
-
-  ve_handler_loop_arg_t arg = { .up = new_up, .core = core };
+  if (!new_up) {
+    int64_t reply = urpc_generic_send(up, URPC_CMD_RESULT, (char *)"L", (int64_t)-1);
+    CHECK_REQ(reply, req);
+    return -1;
+  }
+  new_up->core = core;
 
   ve_urpc_unpin();
 
@@ -106,7 +119,7 @@ static int newpeer_handler(urpc_peer_t *up, urpc_mb_t *m, int64_t req,
   pthread_attr_setstacksize(&_a, stack_sz);
 
   // start new pthread
-  int rc = pthread_create(&__handler_loop_pthreads[__num_ve_peers], &_a, ve_handler_loop, (void *)&arg);
+  int rc = pthread_create(&__handler_loop_pthreads[__num_ve_peers], &_a, peer_handler_loop, new_up);
   if (rc) {
     int new_req = urpc_generic_send(up, URPC_CMD_RESULT, (char *)"L", (int64_t)rc);
     VEO_ERROR("pthread_create failed with rc=%d", rc);
